@@ -1,0 +1,96 @@
+{
+  "dataset": "rdrobust_RDsenate",
+  "description": "U.S. Senate incumbency advantage RD dataset (1914-2010): Democratic vote margin at election t (running variable `margin`) and Democratic vote share at election t+2 (outcome `vote`).",
+  "primary_source_url": "https://raw.githubusercontent.com/rdpackages/rdrobust/main/Python/rdrobust/src/rdrobust/data/rdrobust_RDsenate.csv",
+  "citations": [
+    "Cattaneo, M. D., Frandsen, B., and R. Titiunik (2015). Randomization Inference in the Regression Discontinuity Design: An Application to the Study of Party Advantages in the U.S. Senate. Journal of Causal Inference 3(1): 1-24.",
+    "Calonico, S., Cattaneo, M. D., and R. Titiunik (2014). Robust Nonparametric Confidence Intervals for Regression-Discontinuity Designs. Econometrica 82(6): 2295-2326."
+  ],
+  "raw_csv": {
+    "file": "rdrobust_RDsenate.csv",
+    "bytes": 136500,
+    "total_rows": 1390,
+    "complete_cases_margin_vote": 1297,
+    "missing_vote_rows": 93,
+    "left_obs_margin_lt_0": 595,
+    "right_obs_margin_ge_0": 702,
+    "year_min": 1914,
+    "year_max": 2010,
+    "sha256": "2ce48a5b13499a6ed9c949f5ea64657ff6c131ded582fc7f7f58c92e924f90cd"
+  },
+  "canonical_cct_mserd_tri": {
+    "c": 0.0,
+    "h": 17.75439819268528,
+    "b": 28.028088587700314,
+    "rho": 0.6334501954042102,
+    "p": 1,
+    "q": 2,
+    "kernel": "triangular"
+  },
+  "packed_binaries": {
+    "senate_single_nn": {
+      "file": "senate_single_nn.bin",
+      "bytes": 20896,
+      "n_obs": 1297,
+      "n_queries": 1,
+      "repeats": 1,
+      "sha256": "28eefbb4078306e11866599e4fefaa163137c80e3bc279ab41a878f31cd5b093"
+    },
+    "senate_single_hc2": {
+      "file": "senate_single_hc2.bin",
+      "bytes": 20896,
+      "n_obs": 1297,
+      "n_queries": 1,
+      "repeats": 1,
+      "sha256": "d433629b45a34bfe4f039bcf2aba5f18d6d8209437fc06d3dbff779bb2dcf720"
+    },
+    "senate_kernel_vce_15": {
+      "file": "senate_kernel_vce_15.bin",
+      "bytes": 21792,
+      "n_obs": 1297,
+      "n_queries": 15,
+      "repeats": 1,
+      "sha256": "67bc9246d1cd6c1e34af1abf8b7c0e66513ab16009a022b84820ca46b35b8989"
+    },
+    "senate_bw_sweep_200_hc2": {
+      "file": "senate_bw_sweep_200_hc2.bin",
+      "bytes": 33632,
+      "n_obs": 1297,
+      "n_queries": 200,
+      "repeats": 1,
+      "sha256": "65fae26a859266a0804d4dcefffb8ea240df0ad17ad8d3ea4cdfe00ff8a8bd9a"
+    },
+    "senate_bw_sweep_200_nn": {
+      "file": "senate_bw_sweep_200_nn.bin",
+      "bytes": 33632,
+      "n_obs": 1297,
+      "n_queries": 200,
+      "repeats": 1,
+      "sha256": "f0f940cf249fcb2e71f804187f26fb1828b0f2968a40640769278d574f213e13"
+    },
+    "senate_placebo_sweep_200_hc2": {
+      "file": "senate_placebo_sweep_200_hc2.bin",
+      "bytes": 33632,
+      "n_obs": 1297,
+      "n_queries": 200,
+      "repeats": 1,
+      "sha256": "a6f701e97a96f05e23872acabe14c9bfa171082f23981eecd53e585d057889aa"
+    },
+    "senate_full_sweep_401_hc2": {
+      "file": "senate_full_sweep_401_hc2.bin",
+      "bytes": 46496,
+      "n_obs": 1297,
+      "n_queries": 401,
+      "repeats": 1,
+      "sha256": "38ca59a08e68ebf665760d8507c06321b4068310a24b84d3eb2f0dfed6edbf9b"
+    },
+    "senate_full_sweep_401_nn": {
+      "file": "senate_full_sweep_401_nn.bin",
+      "bytes": 46496,
+      "n_obs": 1297,
+      "n_queries": 401,
+      "repeats": 1,
+      "sha256": "96e424fb9882cef9feb1605ee50537d07e31f6d46e4c7928202138b3ea7c7e70"
+    }
+  }
+}
