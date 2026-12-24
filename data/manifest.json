@@ -1,6 +1,6 @@
 {
   "dataset": "rdrobust_RDsenate",
-  "description": "U.S. Senate incumbency advantage RD dataset (1914-2010): Democratic vote margin at election t (running variable `margin`) and Democratic vote share at election t+2 (outcome `vote`).",
+  "description": "U.S. Senate incumbency advantage RD dataset: 1,390 raw election records (1914-2010), of which 1,297 have complete (margin, vote) pairs spanning 1914-2004 (93 records in 2006-2010 have missing t+2 outcome `vote`).",
   "primary_source_url": "https://raw.githubusercontent.com/rdpackages/rdrobust/main/Python/rdrobust/src/rdrobust/data/rdrobust_RDsenate.csv",
   "citations": [
     "Cattaneo, M. D., Frandsen, B., and R. Titiunik (2015). Randomization Inference in the Regression Discontinuity Design: An Application to the Study of Party Advantages in the U.S. Senate. Journal of Causal Inference 3(1): 1-24.",
@@ -14,8 +14,10 @@
     "missing_vote_rows": 93,
     "left_obs_margin_lt_0": 595,
     "right_obs_margin_ge_0": 702,
-    "year_min": 1914,
-    "year_max": 2010,
+    "raw_year_min": 1914,
+    "raw_year_max": 2010,
+    "complete_year_min": 1914,
+    "complete_year_max": 2004,
     "sha256": "2ce48a5b13499a6ed9c949f5ea64657ff6c131ded582fc7f7f58c92e924f90cd"
   },
   "canonical_cct_mserd_tri": {
@@ -25,7 +27,18 @@
     "rho": 0.6334501954042102,
     "p": 1,
     "q": 2,
-    "kernel": "triangular"
+    "kernel": "triangular",
+    "bandwidth_source": "Pre-computed via rdrobust/rdbwselect(bwselect='mserd', kernel='tri', vce='nn')"
+  },
+  "cutoff_grid_disclosure": {
+    "file": "senate_placebo_sweep_200_hc2.bin",
+    "purpose": "Computational cutoff-grid sensitivity benchmark (c in [-25, +25] at fixed canonical h, b), NOT a clean falsification test.",
+    "main_windows_crossing_c0": 141,
+    "bias_windows_crossing_c0": 200,
+    "clean_noncrossing_placebos": [
+      "senate_clean_placebo_left_nn.bin",
+      "senate_clean_placebo_right_nn.bin"
+    ]
   },
   "packed_binaries": {
     "senate_single_nn": {
@@ -91,6 +104,22 @@
       "n_queries": 401,
       "repeats": 1,
       "sha256": "96e424fb9882cef9feb1605ee50537d07e31f6d46e4c7928202138b3ea7c7e70"
+    },
+    "senate_clean_placebo_left_nn": {
+      "file": "senate_clean_placebo_left_nn.bin",
+      "bytes": 9664,
+      "n_obs": 595,
+      "n_queries": 1,
+      "repeats": 1,
+      "sha256": "010f8941b0d23237f39c0c229df4e0cfb9b8ec0a69ae41f5822b32904df70b82"
+    },
+    "senate_clean_placebo_right_nn": {
+      "file": "senate_clean_placebo_right_nn.bin",
+      "bytes": 11360,
+      "n_obs": 702,
+      "n_queries": 1,
+      "repeats": 1,
+      "sha256": "0212ba64d9e02d638da01ba4e778dfbc2417cced9705d9e570d7689d8c5a85e1"
     }
   }
 }

@@ -39,19 +39,62 @@ MAGIC_OUT = 0x524452424F555431
 
 
 def emit_print_f64_15_subroutine(asm: Arm64Asm, fn_label: str = "_print_f64_15") -> None:
-    """Print FP64 D0 with 15 fractional digits (16-17 significant digits) via raw SYS_write.
+    """Print FP64 D0 with 15 fractional digits (or `nan` / `inf` / `-inf`) via raw SYS_write.
 
     Zero libc/snprintf. Preserves x19-x28, FP, LR. Clobbers x0-x16, d0-d3.
     """
     scale_lbl = f"{fn_label}_scale1e15"
     half_lbl = f"{fn_label}_half"
+    nan_lbl = f"{fn_label}_str_nan"
+    inf_lbl = f"{fn_label}_str_inf"
+    ninf_lbl = f"{fn_label}_str_ninf"
     asm.add_f64_const(scale_lbl, 1_000_000_000_000_000.0)
     asm.add_f64_const(half_lbl, 0.5)
+    asm.add_rodata(nan_lbl, b"nan", align=4)
+    asm.add_rodata(inf_lbl, b"inf", align=4)
+    asm.add_rodata(ninf_lbl, b"-inf", align=4)
 
     asm.label(fn_label)
     asm.stp_pre(FP, LR, SP, -16)
     asm.sub_imm(SP, SP, 64)
 
+    # Guard NaN explicitly (fcmp d0, d0 sets V=1 iff NaN)
+    not_nan = f"{fn_label}_not_nan"
+    done_lbl = f"{fn_label}_done"
+    asm.fcmp_d(0, 0)
+    asm.b_cond("vc", not_nan)
+    asm.movz(0, 1)
+    asm.adr(1, nan_lbl)
+    asm.movz(2, 3)
+    asm.movz(16, SYS_WRITE)
+    asm.svc(0x80)
+    asm.b(done_lbl)
+
+    # Guard +/-Inf (d0 - d0 == 0.0 iff finite)
+    asm.label(not_nan)
+    is_finite = f"{fn_label}_is_finite"
+    is_ninf = f"{fn_label}_is_ninf"
+    asm.fsub_d(1, 0, 0)
+    asm.fcmp_d_zero(1)
+    asm.b_cond("eq", is_finite)
+    asm.fcmp_d_zero(0)
+    asm.b_cond("lt", is_ninf)
+    asm.movz(0, 1)
+    asm.adr(1, inf_lbl)
+    asm.movz(2, 3)
+    asm.movz(16, SYS_WRITE)
+    asm.svc(0x80)
+    asm.b(done_lbl)
+
+    asm.label(is_ninf)
+    asm.movz(0, 1)
+    asm.adr(1, ninf_lbl)
+    asm.movz(2, 4)
+    asm.movz(16, SYS_WRITE)
+    asm.svc(0x80)
+    asm.b(done_lbl)
+
+    asm.label(is_finite)
     asm.movz(9, 0)  # sign flag
     asm.fcmp_d_zero(0)
     non_neg = f"{fn_label}_nonneg"
@@ -126,6 +169,7 @@ def emit_print_f64_15_subroutine(asm: Arm64Asm, fn_label: str = "_print_f64_15")
     asm.movz(16, SYS_WRITE)
     asm.svc(0x80)
 
+    asm.label(done_lbl)
     asm.add_imm(SP, SP, 64)
     asm.ldp_post(FP, LR, SP, 16)
     asm.ret()
@@ -365,6 +409,25 @@ def emit_solve_side_subroutine(asm: Arm64Asm) -> None:
     asm.ldr(25, 4, 48)    # x25 = vce
     asm.ldr(26, 4, 56)    # x26 = nnmatch
 
+    # Default n_h = 0 in case bandwidths/cutoff are invalid
+    asm.movz(0, 0)
+    asm.str(0, SP, W_NH)
+
+    # Validate finite c, and finite positive h > 0, b > 0
+    asm.fsub_d(0, 8, 8)
+    asm.fcmp_d_zero(0)
+    asm.b_cond("ne", "_ss_degenerate")
+    asm.fsub_d(0, 9, 9)
+    asm.fcmp_d_zero(0)
+    asm.b_cond("ne", "_ss_degenerate")
+    asm.fcmp_d_zero(9)
+    asm.b_cond("le", "_ss_degenerate")
+    asm.fsub_d(0, 10, 10)
+    asm.fcmp_d_zero(0)
+    asm.b_cond("ne", "_ss_degenerate")
+    asm.fcmp_d_zero(10)
+    asm.b_cond("le", "_ss_degenerate")
+
     asm.str_d(9, SP, W_HVAL)
     asm.str_d(10, SP, W_BVAL)
 
@@ -516,6 +579,103 @@ def emit_solve_side_subroutine(asm: Arm64Asm) -> None:
     asm.label("_ss_nh_store")
     asm.str(28, SP, W_NH)
 
+    # Compute exact n_b (when b >= h, n_b == neff; when h > b, binary search on b)
+    asm.fcmp_d(10, 9)
+    asm.b_cond("lt", "_ss_nb_calc")
+    asm.mov(0, 27)
+    asm.b("_ss_support_chk")
+
+    asm.label("_ss_nb_calc")
+    asm.ldr(5, SP, W_SIDE)
+    asm.cbnz(5, "_ss_nb_right")
+    asm.fsub_d(0, 8, 10)  # c - b
+    asm.mov(0, 19)
+    asm.mov(1, 21)
+    asm.mov(2, 22)
+    asm.bl("_lower_bound_f64")
+    asm.mov(14, 0)
+    asm.label("_ss_nb_l_back")
+    asm.cmp(14, 21)
+    asm.b_cond("ls", "_ss_nb_l_fwd")
+    asm.sub_imm(1, 14, 1)
+    asm.ldr_d_reg_lsl3(0, 19, 1)
+    asm.fsub_d(0, 0, 8)
+    asm.fabs_d(0, 0)
+    asm.fmov_d(1, 12)
+    asm.mov(0, 24)
+    asm.bl("_kweight_scalar")
+    asm.fcmp_d_zero(0)
+    asm.b_cond("le", "_ss_nb_l_fwd")
+    asm.sub_imm(14, 14, 1)
+    asm.b("_ss_nb_l_back")
+    asm.label("_ss_nb_l_fwd")
+    asm.cmp(14, 22)
+    asm.b_cond("hs", "_ss_nb_l_calc")
+    asm.ldr_d_reg_lsl3(0, 19, 14)
+    asm.fsub_d(0, 0, 8)
+    asm.fabs_d(0, 0)
+    asm.fmov_d(1, 12)
+    asm.mov(0, 24)
+    asm.bl("_kweight_scalar")
+    asm.fcmp_d_zero(0)
+    asm.b_cond("gt", "_ss_nb_l_calc")
+    asm.add_imm(14, 14, 1)
+    asm.b("_ss_nb_l_fwd")
+    asm.label("_ss_nb_l_calc")
+    asm.sub(0, 22, 14)
+    asm.b("_ss_support_chk")
+
+    asm.label("_ss_nb_right")
+    asm.fadd_d(0, 8, 10)  # c + b
+    asm.mov(0, 19)
+    asm.mov(1, 21)
+    asm.mov(2, 22)
+    asm.bl("_upper_bound_f64")
+    asm.mov(14, 0)
+    asm.label("_ss_nb_r_fwd")
+    asm.cmp(14, 22)
+    asm.b_cond("hs", "_ss_nb_r_back")
+    asm.ldr_d_reg_lsl3(0, 19, 14)
+    asm.fsub_d(0, 0, 8)
+    asm.fabs_d(0, 0)
+    asm.fmov_d(1, 12)
+    asm.mov(0, 24)
+    asm.bl("_kweight_scalar")
+    asm.fcmp_d_zero(0)
+    asm.b_cond("le", "_ss_nb_r_back")
+    asm.add_imm(14, 14, 1)
+    asm.b("_ss_nb_r_fwd")
+    asm.label("_ss_nb_r_back")
+    asm.cmp(14, 21)
+    asm.b_cond("ls", "_ss_nb_r_calc")
+    asm.sub_imm(1, 14, 1)
+    asm.ldr_d_reg_lsl3(0, 19, 1)
+    asm.fsub_d(0, 0, 8)
+    asm.fabs_d(0, 0)
+    asm.fmov_d(1, 12)
+    asm.mov(0, 24)
+    asm.bl("_kweight_scalar")
+    asm.fcmp_d_zero(0)
+    asm.b_cond("gt", "_ss_nb_r_calc")
+    asm.sub_imm(14, 14, 1)
+    asm.b("_ss_nb_r_back")
+    asm.label("_ss_nb_r_calc")
+    asm.sub(0, 14, 21)
+
+    # Guard sufficient local support: n_h >= 2, n_b >= 3; for HC1 (vce==4): n_h >= 3, neff >= 4
+    asm.label("_ss_support_chk")
+    asm.cmp_imm(28, 2)
+    asm.b_cond("lo", "_ss_degenerate")
+    asm.cmp_imm(0, 3)
+    asm.b_cond("lo", "_ss_degenerate")
+    asm.cmp_imm(25, 4)
+    asm.b_cond("ne", "_ss_support_ok")
+    asm.cmp_imm(28, 3)
+    asm.b_cond("lo", "_ss_degenerate")
+    asm.cmp_imm(27, 4)
+    asm.b_cond("lo", "_ss_degenerate")
+    asm.label("_ss_support_ok")
+
     # =========================================================================
     # STEP C: PASS 1 — HOISTED-KERNEL 128-BIT NEON (2 x FP64) 14-MOMENT LOOP
     # =========================================================================
@@ -630,9 +790,19 @@ def emit_solve_side_subroutine(asm: Arm64Asm) -> None:
     #   d16=Sh0, d17=Sh1, d18=Sh2, d19=Sh3, d20=Th0, d21=Th1
     #   d22=Sb0, d23=Sb1, d24=Sb2, d25=Sb3, d26=Sb4, d27=Tb0, d28=Tb1, d29=Tb2
     #
-    # 2x2 inverse of G_p:
-    asm.fmul_d(0, 16, 18)          # Sh0 * Sh2
-    asm.fmsub_d(0, 17, 17, 0)      # detp = Sh0*Sh2 - Sh1^2
+    # 2x2 inverse of G_p with singularity / conditioning guards:
+    asm.ldr_d_lit(15, "c_det_eps")
+    asm.fcmp_d(16, 15)
+    asm.b_cond("le", "_ss_degenerate")
+    asm.fmul_d(14, 16, 18)         # d14 = Sh0 * Sh2
+    asm.fmsub_d(0, 17, 17, 14)     # detp = Sh0*Sh2 - Sh1^2
+    asm.fcmp_d(0, 15)
+    asm.b_cond("le", "_ss_degenerate")
+    asm.ldr_d_lit(1, "c_rel_eps")
+    asm.fmul_d(1, 1, 14)
+    asm.fcmp_d(0, 1)
+    asm.b_cond("le", "_ss_degenerate")
+
     asm.ldr_d_lit(1, "c_one")
     asm.fdiv_d(0, 1, 0)            # inv_detp
     asm.fmul_d(2, 18, 0)           # d2 = ip00 = Sh2 * inv_detp
@@ -661,23 +831,38 @@ def emit_solve_side_subroutine(asm: Arm64Asm) -> None:
     asm.fmadd_d(7, 3, 19, 7)       # d7 = gamma
     asm.str_d(7, SP, W_GAMMA)
 
-    # 3x3 Cholesky inverse of G_q (Sb0=d22, Sb1=d23, Sb2=d24, Sb3=d25, Sb4=d26)
+    # 3x3 Cholesky inverse of G_q (Sb0=d22, Sb1=d23, Sb2=d24, Sb3=d25, Sb4=d26) with pivot guards
+    asm.ldr_d_lit(15, "c_det_eps")
+    asm.fcmp_d(22, 15)
+    asm.b_cond("le", "_ss_degenerate")
     asm.fsqrt_d(8, 22)             # d8 = L00 = sqrt(Sb0)
     asm.fdiv_d(9, 23, 8)           # d9 = L10 = Sb1 / L00
     asm.fdiv_d(10, 24, 8)          # d10 = L20 = Sb2 / L00
 
-    asm.fmsub_d(11, 9, 9, 24)      # Sb2 - L10^2
+    asm.fmsub_d(11, 9, 9, 24)      # p1 = Sb2 - L10^2
+    asm.fcmp_d(11, 15)
+    asm.b_cond("le", "_ss_degenerate")
+    asm.ldr_d_lit(1, "c_rel_eps")
+    asm.fmul_d(1, 1, 24)
+    asm.fcmp_d(11, 1)
+    asm.b_cond("le", "_ss_degenerate")
     asm.fsqrt_d(11, 11)            # d11 = L11
 
     asm.fmsub_d(12, 10, 9, 25)     # Sb3 - L20*L10
     asm.fdiv_d(12, 12, 11)         # d12 = L21
 
     asm.fmsub_d(13, 10, 10, 26)    # Sb4 - L20^2
-    asm.fmsub_d(13, 12, 12, 13)    # Sb4 - L20^2 - L21^2
+    asm.fmsub_d(13, 12, 12, 13)    # p2 = Sb4 - L20^2 - L21^2
+    asm.fcmp_d(13, 15)
+    asm.b_cond("le", "_ss_degenerate")
+    asm.ldr_d_lit(1, "c_rel_eps")
+    asm.fmul_d(1, 1, 26)
+    asm.fcmp_d(13, 1)
+    asm.b_cond("le", "_ss_degenerate")
     asm.fsqrt_d(13, 13)            # d13 = L22
 
     # Invert lower triangular L:
-    # d1 = 1.0 still holds 1.0
+    asm.ldr_d_lit(1, "c_one")
     asm.fdiv_d(0, 1, 8)            # d0 = I00 = 1 / L00
     asm.fdiv_d(2, 1, 11)           # d2 = I11 = 1 / L11
     asm.fdiv_d(3, 1, 13)           # d3 = I22 = 1 / L22
@@ -1141,6 +1326,7 @@ def emit_solve_side_subroutine(asm: Arm64Asm) -> None:
     # Compute Ji = ri - li, sy = sum(ys[li..ri]) - ys[pos]
     asm.label("_nn_sum")
     asm.sub(8, 7, 6)               # x8 = Ji
+    asm.cbz(8, "_ss_degenerate")
     asm.ldr_d_lit(9, "c_zero")     # d9 = sy
     asm.mov(9, 6)                  # x9 = j = li
     asm.label("_nn_sum_loop")
@@ -1193,12 +1379,23 @@ def emit_solve_side_subroutine(asm: Arm64Asm) -> None:
     asm.b("_nn_pos_loop")
 
     # =========================================================================
-    # STORE V_cl, V_rb & EPILOGUE
+    # DEGENERATE / SINGULAR HANDLER & EPILOGUE
     # =========================================================================
+    asm.label("_ss_degenerate")
+    asm.ldr_d_lit(0, "c_nan")
+    asm.str_d(0, 23, 0)            # out->mu_cl = NaN
+    asm.str_d(0, 23, 8)            # out->mu_bc = NaN
+    asm.str_d(0, 23, 16)           # out->v_cl  = NaN
+    asm.str_d(0, 23, 24)           # out->v_rb  = NaN
+    asm.ldr(0, SP, W_NH)
+    asm.str(0, 23, 32)             # out->n_h
+    asm.b("_ss_epilogue")
+
     asm.label("_p2_store")
     asm.str_d(28, 23, 16)          # out->v_cl
     asm.str_d(29, 23, 24)          # out->v_rb
 
+    asm.label("_ss_epilogue")
     asm.ldp_d(8, 9, SP, 336)
     asm.ldp_d(10, 11, SP, 352)
     asm.ldp_d(12, 13, SP, 368)
@@ -1338,6 +1535,9 @@ def build_rdrobust_binary(out_path: pathlib.Path) -> dict:
     asm.add_f64_const("c_050", 0.5)
     asm.add_f64_const("c_hfloor", 1e-8)
     asm.add_f64_const("c_eps_sqrt", 1.4901161193847656e-8)
+    asm.add_f64_const("c_det_eps", 1e-18)
+    asm.add_f64_const("c_rel_eps", 1e-14)
+    asm.add_f64_const("c_nan", float("nan"))
     asm.add_f64x2_const("v_one", 1.0, 1.0)
     asm.add_f64x2_const("v_hfloor", 1e-8, 1e-8)
 
@@ -1357,11 +1557,12 @@ def build_rdrobust_binary(out_path: pathlib.Path) -> dict:
     asm.ldr(19, 1, 8)   # x19 = argv[1] (input.bin)
     asm.ldr(20, 1, 16)  # x20 = argv[2] (output.bin)
 
-    # Open + mmap input file read-only
+    # Open + mmap input file read-only (returns x0 = in_map, x1 = file_size)
     asm.mov(0, 19)
     asm.movz(1, 64)
     asm.bl("_open_mmap_ro")
     asm.mov(21, 0)      # x21 = in_map
+    asm.mov(12, 1)      # x12 = file_size
 
     # Check input magic == MAGIC_IN
     asm.ldr(0, 21, 0)
@@ -1377,12 +1578,74 @@ def build_rdrobust_binary(out_path: pathlib.Path) -> dict:
     asm.cbnz(25, "_rep_ok")
     asm.movz(25, 1)
     asm.label("_rep_ok")
-    asm.ldr(0, 21, 32)   # x_offset
-    asm.add(26, 21, 0)   # x26 = X_ptr
-    asm.ldr(0, 21, 40)   # y_offset
-    asm.add(27, 21, 0)   # x27 = Y_ptr
-    asm.ldr(0, 21, 48)   # q_offset
-    asm.add(28, 21, 0)   # x28 = Q_ptr
+    asm.ldr(9, 21, 32)   # x9  = x_offset
+    asm.ldr(10, 21, 40)  # x10 = y_offset
+    asm.ldr(11, 21, 48)  # x11 = q_offset
+
+    # Strict overflow-safe header & file bounds validation (exit 8 on invalid header)
+    # 1. n_obs <= file_size >> 3; x_offset, y_offset in [64, file_size - n_obs*8]
+    asm.lsr_imm(0, 12, 3)
+    asm.cmp(23, 0)
+    asm.b_cond("hi", "_bad_header")
+    asm.lsl_imm(0, 23, 3)       # obs_bytes (cannot overflow)
+    asm.sub(1, 12, 0)           # max_xy_off = file_size - obs_bytes
+    asm.cmp_imm(9, 64)
+    asm.b_cond("lo", "_bad_header")
+    asm.cmp(9, 1)
+    asm.b_cond("hi", "_bad_header")
+    asm.cmp_imm(10, 64)
+    asm.b_cond("lo", "_bad_header")
+    asm.cmp(10, 1)
+    asm.b_cond("hi", "_bad_header")
+
+    # 2. n_queries <= file_size >> 6 (also guarantees (n_queries+1)*64 cannot overflow)
+    asm.lsr_imm(0, 12, 6)
+    asm.cmp(24, 0)
+    asm.b_cond("hi", "_bad_header")
+    asm.mov_imm64(2, 1 << 26)   # cap at 67M queries (~4 GiB output)
+    asm.cmp(24, 2)
+    asm.b_cond("hi", "_bad_header")
+    asm.lsl_imm(0, 24, 6)       # q_bytes (cannot overflow)
+    asm.sub(1, 12, 0)           # max_q_off = file_size - q_bytes
+    asm.cmp_imm(11, 64)
+    asm.b_cond("lo", "_bad_header")
+    asm.cmp(11, 1)
+    asm.b_cond("hi", "_bad_header")
+    asm.b("_header_ok")
+
+    asm.label("_bad_header")
+    emit_exit(asm, 8)
+
+    asm.label("_header_ok")
+    asm.add(26, 21, 9)   # x26 = X_ptr
+    asm.add(27, 21, 10)  # x27 = Y_ptr
+    asm.add(28, 21, 11)  # x28 = Q_ptr
+
+    # Pre-validate query enum codes (kernel in {0,1,2}, vce in {0..4}, nnmatch>=1 if vce==2)
+    asm.movz(5, 0)
+    asm.label("_val_q_loop")
+    asm.cmp(5, 24)
+    asm.b_cond("hs", "_val_q_done")
+    asm.lsl_imm(6, 5, 6)
+    asm.add(6, 28, 6)    # &Q[i]
+    asm.ldr(0, 6, 40)    # kernel
+    asm.cmp_imm(0, 2)
+    asm.b_cond("hi", "_bad_query")
+    asm.ldr(1, 6, 48)    # vce
+    asm.cmp_imm(1, 4)
+    asm.b_cond("hi", "_bad_query")
+    asm.cmp_imm(1, 2)
+    asm.b_cond("ne", "_val_q_next")
+    asm.ldr(2, 6, 56)    # nnmatch
+    asm.cbz(2, "_bad_query")
+    asm.label("_val_q_next")
+    asm.add_imm(5, 5, 1)
+    asm.b("_val_q_loop")
+
+    asm.label("_bad_query")
+    emit_exit(asm, 9)
+
+    asm.label("_val_q_done")
 
     # Allocate output buffer via SYS_mmap: out_bytes = (n_queries + 1) * 64
     asm.add_imm(1, 24, 1)
@@ -1455,7 +1718,8 @@ def build_rdrobust_binary(out_path: pathlib.Path) -> dict:
     asm.ldr(2, SP, 8)
     asm.bl("_write_file")
 
-    # Print query 0 high-precision results + timing to stdout (zero libc)
+    # Print query 0 high-precision results (only if n_queries > 0!) + timing to stdout (zero libc)
+    asm.cbz(24, "_print_summary_only")
     q0_fields = [
         ("s_tau_conv", b"tau_conv=", 64),
         ("s_tau_bc",   b"\ntau_bc=", 72),
@@ -1478,8 +1742,10 @@ def build_rdrobust_binary(out_path: pathlib.Path) -> dict:
     asm.ldr_d(0, 22, 120)
     asm.fcvtzs_x_d(0, 0)
     asm.bl("_print_u64")
+    emit_write_literal(asm, "s_nl_q0", b"\n")
 
-    emit_write_literal(asm, "s_nq", b"\nn_queries=")
+    asm.label("_print_summary_only")
+    emit_write_literal(asm, "s_nq", b"n_queries=")
     asm.mov(0, 24)
     asm.bl("_print_u64")
 

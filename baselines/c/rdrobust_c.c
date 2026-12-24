@@ -3,8 +3,9 @@
  *
  * Implements the exact Calonico-Cattaneo-Titiunik (2014) local linear (p=1)
  * and local quadratic bias-corrected (q=2) Sharp RD estimator with:
- *   - Triangular, Epanechnikov, and Uniform kernels (hoisted loops for auto-vectorization)
- *   - HC0, HC1, HC2, HC3, and Nearest-Neighbor (nnmatch=3) robust variance
+ *   - Triangular, Epanechnikov, and Uniform kernels (hoisted loops in Pass 1 & HC Pass 2)
+ *   - Strict scalar reductions (default IEEE-754 clang -O3; see rdrobust_c_simd.c for 2-lane SIMD)
+ *   - HC0, HC1, HC2, HC3, and Nearest-Neighbor (nnmatch) robust variance
  *   - O(log N) binary-search window & effective sample count (no per-obs branch in Pass 1)
  *   - Identical binary input/output protocol (`RDRBIN01` / `RDRBOUT1`)
  *   - Identical monotonic hardware timer (`cntvct_el0` / `cntfrq_el0`)
@@ -172,6 +173,34 @@ typedef struct {
         v_rb += r2b * gb * gb;                                            \
     }
 
+static inline __attribute__((always_inline)) uint64_t count_within_bw(
+    const double *X,
+    uint64_t lo,
+    uint64_t hi,
+    double c,
+    double bw,
+    double inv_bw,
+    uint64_t kernel,
+    int side
+) {
+    if (side == 0) {
+        uint64_t idx = lower_bound_f64(X, lo, hi, c - bw);
+        while (idx > lo && kweight_any(fabs(X[idx - 1] - c), inv_bw, kernel) > 0.0) idx--;
+        while (idx < hi && kweight_any(fabs(X[idx] - c), inv_bw, kernel) <= 0.0) idx++;
+        return hi - idx;
+    } else {
+        uint64_t idx = upper_bound_f64(X, lo, hi, c + bw);
+        while (idx < hi && kweight_any(fabs(X[idx] - c), inv_bw, kernel) > 0.0) idx++;
+        while (idx > lo && kweight_any(fabs(X[idx - 1] - c), inv_bw, kernel) <= 0.0) idx--;
+        return idx - lo;
+    }
+}
+
+static inline SideOut degenerate_side(uint64_t n_h) {
+    SideOut out = {NAN, NAN, NAN, NAN, n_h};
+    return out;
+}
+
 static SideOut solve_side(
     const double * __restrict X,
     const double * __restrict Y,
@@ -185,6 +214,10 @@ static SideOut solve_side(
     uint64_t nnmatch,
     int side
 ) {
+    if (!isfinite(c) || !isfinite(h) || !isfinite(b) || !(h > 0.0) || !(b > 0.0)) {
+        return degenerate_side(0);
+    }
+
     const double inv_h = 1.0 / h;
     const double inv_b = 1.0 / b;
     const double dmax = (b >= h) ? b : h;
@@ -195,21 +228,18 @@ static SideOut solve_side(
 
     const uint64_t neff = hi - lo;
 
-    /* O(log N) exact n_h count */
-    uint64_t n_h;
-    if (side == 0) {
-        uint64_t idx = lower_bound_f64(X, lo, hi, c - h);
-        while (idx > lo && kweight_any(fabs(X[idx - 1] - c), inv_h, kernel) > 0.0) idx--;
-        while (idx < hi && kweight_any(fabs(X[idx] - c), inv_h, kernel) <= 0.0) idx++;
-        n_h = hi - idx;
-    } else {
-        uint64_t idx = upper_bound_f64(X, lo, hi, c + h);
-        while (idx < hi && kweight_any(fabs(X[idx] - c), inv_h, kernel) > 0.0) idx++;
-        while (idx > lo && kweight_any(fabs(X[idx - 1] - c), inv_h, kernel) <= 0.0) idx--;
-        n_h = idx - lo;
+    /* O(log N) exact n_h and n_b counts */
+    const uint64_t n_h = count_within_bw(X, lo, hi, c, h, inv_h, kernel, side);
+    const uint64_t n_b = (b >= h) ? neff : count_within_bw(X, lo, hi, c, b, inv_b, kernel, side);
+
+    if (n_h < 2 || n_b < 3) {
+        return degenerate_side(n_h);
+    }
+    if (vce == 4 && (n_h <= 2 || neff <= 3)) {
+        return degenerate_side(n_h);
     }
 
-    /* Pass 1: 14-moment accumulation (hoisted by kernel for auto-vectorization) */
+    /* Pass 1: 14-moment accumulation (hoisted by kernel) */
     double sh0 = 0.0, sh1 = 0.0, sh2 = 0.0, sh3 = 0.0, th0 = 0.0, th1 = 0.0;
     double sb0 = 0.0, sb1 = 0.0, sb2 = 0.0, sb3 = 0.0, sb4 = 0.0, tb0 = 0.0, tb1 = 0.0, tb2 = 0.0;
 
@@ -217,8 +247,12 @@ static SideOut solve_side(
     else if (kernel == 1) { PASS1_BODY(kweight_epa); }
     else { PASS1_BODY(kweight_uni); }
 
-    /* 2x2 symmetric inverse of G_p */
-    double detp = sh0 * sh2 - sh1 * sh1;
+    /* 2x2 symmetric inverse of G_p with singularity/conditioning guard */
+    double sh0_sh2 = sh0 * sh2;
+    double detp = sh0_sh2 - sh1 * sh1;
+    if (!(sh0 > 1e-18) || !(detp > 1e-18) || !(detp > 1e-14 * sh0_sh2)) {
+        return degenerate_side(n_h);
+    }
     double inv_detp = 1.0 / detp;
     double ip00 = sh2 * inv_detp;
     double ip01 = -sh1 * inv_detp;
@@ -227,13 +261,24 @@ static SideOut solve_side(
     double bp0 = ip00 * th0 + ip01 * th1;
     double bp1 = ip01 * th0 + ip11 * th1;
 
-    /* 3x3 symmetric Cholesky inverse of G_q */
+    /* 3x3 symmetric Cholesky inverse of G_q with positive pivot guards */
+    if (!(sb0 > 1e-18)) {
+        return degenerate_side(n_h);
+    }
     double L00 = sqrt(sb0);
     double L10 = sb1 / L00;
     double L20 = sb2 / L00;
-    double L11 = sqrt(sb2 - L10 * L10);
+    double p1 = sb2 - L10 * L10;
+    if (!(p1 > 1e-18) || !(p1 > 1e-14 * sb2)) {
+        return degenerate_side(n_h);
+    }
+    double L11 = sqrt(p1);
     double L21 = (sb3 - L20 * L10) / L11;
-    double L22 = sqrt(sb4 - L20 * L20 - L21 * L21);
+    double p2 = sb4 - L20 * L20 - L21 * L21;
+    if (!(p2 > 1e-18) || !(p2 > 1e-14 * sb4)) {
+        return degenerate_side(n_h);
+    }
+    double L22 = sqrt(p2);
 
     double I00 = 1.0 / L00;
     double I11 = 1.0 / L11;
@@ -368,19 +413,59 @@ int main(int argc, char **argv) {
     close(fd);
     if (in_map == MAP_FAILED) return 3;
 
+    const uint64_t file_size = (uint64_t)st.st_size;
     const InHeader *hdr = (const InHeader *)in_map;
-    if (hdr->magic != MAGIC_IN) return 6;
+    if (hdr->magic != MAGIC_IN) {
+        munmap(in_map, (size_t)st.st_size);
+        return 6;
+    }
 
     const uint64_t n_obs = hdr->n_obs;
     const uint64_t n_queries = hdr->n_queries;
     const uint64_t repeats = hdr->repeats ? hdr->repeats : 1;
+
+    /* Strict overflow-safe header & file bounds validation */
+    if (n_obs > file_size / sizeof(double)) {
+        munmap(in_map, (size_t)st.st_size);
+        return 8;
+    }
+    const uint64_t obs_bytes = n_obs * sizeof(double);
+    if (hdr->x_offset < sizeof(InHeader) || hdr->x_offset > file_size - obs_bytes ||
+        hdr->y_offset < sizeof(InHeader) || hdr->y_offset > file_size - obs_bytes) {
+        munmap(in_map, (size_t)st.st_size);
+        return 8;
+    }
+    if (n_queries > file_size / sizeof(RdQuery) ||
+        n_queries > (1ULL << 26) ||
+        n_queries > (SIZE_MAX - sizeof(OutHeader)) / sizeof(RdResult)) {
+        munmap(in_map, (size_t)st.st_size);
+        return 8;
+    }
+    const uint64_t q_bytes = n_queries * sizeof(RdQuery);
+    if (hdr->q_offset < sizeof(InHeader) || hdr->q_offset > file_size - q_bytes) {
+        munmap(in_map, (size_t)st.st_size);
+        return 8;
+    }
+
     const double *X = (const double *)((const uint8_t *)in_map + hdr->x_offset);
     const double *Y = (const double *)((const uint8_t *)in_map + hdr->y_offset);
     const RdQuery *queries = (const RdQuery *)((const uint8_t *)in_map + hdr->q_offset);
 
+    /* Validate query enum codes before timed loop */
+    for (uint64_t q = 0; q < n_queries; q++) {
+        if (queries[q].kernel > 2 || queries[q].vce > 4 ||
+            (queries[q].vce == 2 && queries[q].nnmatch == 0)) {
+            munmap(in_map, (size_t)st.st_size);
+            return 9;
+        }
+    }
+
     const size_t out_bytes = sizeof(OutHeader) + (size_t)n_queries * sizeof(RdResult);
     uint8_t *out_buf = (uint8_t *)calloc(1, out_bytes);
-    if (!out_buf) return 7;
+    if (!out_buf) {
+        munmap(in_map, (size_t)st.st_size);
+        return 7;
+    }
     OutHeader *ohdr = (OutHeader *)out_buf;
     RdResult *results = (RdResult *)(out_buf + sizeof(OutHeader));
 
@@ -443,10 +528,13 @@ int main(int argc, char **argv) {
     uint64_t sec = ticks / freq;
     uint64_t rem = ticks % freq;
     uint64_t compute_ns = sec * 1000000000ULL + (rem * 1000000000ULL) / freq;
-    printf("tau_conv=%.17g\ntau_bc=%.17g\nse_conv=%.17g\nse_rb=%.17g\nz_conv=%.17g\nz_rb=%.17g\n"
-           "n_eff_l=%.0f\nn_eff_r=%.0f\nn_queries=%llu\ncompute_ticks=%llu\ncntfrq_hz=%llu\ncompute_ns=%llu\n",
-           results[0].tau_conv, results[0].tau_bc, results[0].se_conv, results[0].se_rb,
-           results[0].z_conv, results[0].z_rb, results[0].n_eff_l, results[0].n_eff_r,
+    if (n_queries > 0) {
+        printf("tau_conv=%.17g\ntau_bc=%.17g\nse_conv=%.17g\nse_rb=%.17g\nz_conv=%.17g\nz_rb=%.17g\n"
+               "n_eff_l=%.0f\nn_eff_r=%.0f\n",
+               results[0].tau_conv, results[0].tau_bc, results[0].se_conv, results[0].se_rb,
+               results[0].z_conv, results[0].z_rb, results[0].n_eff_l, results[0].n_eff_r);
+    }
+    printf("n_queries=%llu\ncompute_ticks=%llu\ncntfrq_hz=%llu\ncompute_ns=%llu\n",
            (unsigned long long)n_queries, (unsigned long long)ticks,
            (unsigned long long)freq, (unsigned long long)compute_ns);
 

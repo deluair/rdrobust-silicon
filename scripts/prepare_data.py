@@ -42,11 +42,21 @@ RAW_CSV = DATA_DIR / "rdrobust_RDsenate.csv"
 
 MAGIC_IN = 0x52445242494E3031
 
-# Canonical CCT MSE-optimal bandwidths from rdrobust(vote, margin, c=0)
+# Canonical CCT MSE-optimal bandwidths pre-computed from rdrobust(vote, margin, c=0)
 # (p=1, q=2, kernel='tri', bwselect='mserd', vce='nn')
 CANONICAL_H = 17.754398192685279
 CANONICAL_B = 28.028088587700314
 CANONICAL_RHO = CANONICAL_H / CANONICAL_B
+
+# Genuine non-crossing Cattaneo-Idrobo-Titiunik (2019) placebo cutoffs at subsample medians
+# Left subsample (margin < 0, N = 595): c_med = -13.295439, rdbwselect MSE-optimal (h, b)
+CLEAN_PLACEBO_LEFT_C = -13.295439
+CLEAN_PLACEBO_LEFT_H = 5.232440066845242
+CLEAN_PLACEBO_LEFT_B = 6.995869718805506
+# Right subsample (margin >= 0, N = 702): c_med = +20.529782, rdbwselect MSE-optimal (h, b)
+CLEAN_PLACEBO_RIGHT_C = 20.529782
+CLEAN_PLACEBO_RIGHT_H = 5.626694127989323
+CLEAN_PLACEBO_RIGHT_B = 8.770098761614193
 
 SOURCE_URL = (
     "https://raw.githubusercontent.com/rdpackages/rdrobust/main/"
@@ -166,14 +176,16 @@ def main() -> None:
         DATA_DIR / "senate_bw_sweep_200_nn.bin", x, y, bw_nn, repeats=1
     )
 
-    # 4. 200-placebo cutoff sweep (c in [-25.0, +25.0], fixed canonical h, b)
+    # 4. 200-cutoff grid sensitivity benchmark (c in [-25.0, +25.0], fixed canonical h, b)
+    # Note: 141/200 main windows (142 intervals) and 200/200 bias windows cross the true cutoff c=0,
+    # so this is a computational cutoff-grid sensitivity workload, NOT a clean falsification test.
     cs = np.linspace(-25.0, 25.0, 200)
     pl_hc2 = [(float(c), CANONICAL_H, CANONICAL_H, CANONICAL_B, CANONICAL_B, 0, 0, 3) for c in cs]
     artifacts["senate_placebo_sweep_200_hc2"] = pack_input_bin(
         DATA_DIR / "senate_placebo_sweep_200_hc2.bin", x, y, pl_hc2, repeats=1
     )
 
-    # 5. Combined 401-spec battery (1 canonical + 200 bandwidth + 200 placebo)
+    # 5. Combined 401-spec battery (1 canonical + 200 bandwidth + 200 cutoff-grid)
     full_401 = [(0.0, CANONICAL_H, CANONICAL_H, CANONICAL_B, CANONICAL_B, 0, 0, 3)] + bw_hc2 + pl_hc2
     artifacts["senate_full_sweep_401_hc2"] = pack_input_bin(
         DATA_DIR / "senate_full_sweep_401_hc2.bin", x, y, full_401, repeats=1
@@ -187,11 +199,43 @@ def main() -> None:
         DATA_DIR / "senate_full_sweep_401_nn.bin", x, y, full_401_nn, repeats=1
     )
 
+    # 6. Genuine non-crossing Cattaneo-Idrobo-Titiunik placebo falsification checks
+    #    Strictly restricted to margin < 0 (control) and margin >= 0 (treated) subsamples so
+    #    neither h nor b windows ever cross the true treatment threshold c = 0.
+    x_left, y_left = x[x < 0.0], y[x < 0.0]
+    x_right, y_right = x[x >= 0.0], y[x >= 0.0]
+    artifacts["senate_clean_placebo_left_nn"] = pack_input_bin(
+        DATA_DIR / "senate_clean_placebo_left_nn.bin",
+        x_left,
+        y_left,
+        [(CLEAN_PLACEBO_LEFT_C, CLEAN_PLACEBO_LEFT_H, CLEAN_PLACEBO_LEFT_H, CLEAN_PLACEBO_LEFT_B, CLEAN_PLACEBO_LEFT_B, 0, 2, 3)],
+        repeats=1,
+    )
+    artifacts["senate_clean_placebo_right_nn"] = pack_input_bin(
+        DATA_DIR / "senate_clean_placebo_right_nn.bin",
+        x_right,
+        y_right,
+        [(CLEAN_PLACEBO_RIGHT_C, CLEAN_PLACEBO_RIGHT_H, CLEAN_PLACEBO_RIGHT_H, CLEAN_PLACEBO_RIGHT_B, CLEAN_PLACEBO_RIGHT_B, 0, 2, 3)],
+        repeats=1,
+    )
+
+    cross_h_obs = int(sum(
+        ((c < 0 and np.any((x >= 0) & (x < c + CANONICAL_H))) or
+         (c > 0 and np.any((x < 0) & (x > c - CANONICAL_H))))
+        for c in cs
+    ))
+    cross_b_obs = int(sum(
+        ((c < 0 and np.any((x >= 0) & (x < c + CANONICAL_B))) or
+         (c > 0 and np.any((x < 0) & (x > c - CANONICAL_B))))
+        for c in cs
+    ))
+
     manifest = {
         "dataset": "rdrobust_RDsenate",
         "description": (
-            "U.S. Senate incumbency advantage RD dataset (1914-2010): Democratic vote margin at "
-            "election t (running variable `margin`) and Democratic vote share at election t+2 (outcome `vote`)."
+            "U.S. Senate incumbency advantage RD dataset: 1,390 raw election records (1914-2010), "
+            "of which 1,297 have complete (margin, vote) pairs spanning 1914-2004 "
+            "(93 records in 2006-2010 have missing t+2 outcome `vote`)."
         ),
         "primary_source_url": SOURCE_URL,
         "citations": [
@@ -206,8 +250,10 @@ def main() -> None:
             "missing_vote_rows": total_rows - len(x),
             "left_obs_margin_lt_0": n_left,
             "right_obs_margin_ge_0": n_right,
-            "year_min": int(df["year"].min()),
-            "year_max": int(df["year"].max()),
+            "raw_year_min": int(df["year"].min()),
+            "raw_year_max": int(df["year"].max()),
+            "complete_year_min": int(df.loc[mask, "year"].min()),
+            "complete_year_max": int(df.loc[mask, "year"].max()),
             "sha256": sha256_file(RAW_CSV),
         },
         "canonical_cct_mserd_tri": {
@@ -218,6 +264,17 @@ def main() -> None:
             "p": 1,
             "q": 2,
             "kernel": "triangular",
+            "bandwidth_source": "Pre-computed via rdrobust/rdbwselect(bwselect='mserd', kernel='tri', vce='nn')",
+        },
+        "cutoff_grid_disclosure": {
+            "file": "senate_placebo_sweep_200_hc2.bin",
+            "purpose": "Computational cutoff-grid sensitivity benchmark (c in [-25, +25] at fixed canonical h, b), NOT a clean falsification test.",
+            "main_windows_crossing_c0": cross_h_obs,
+            "bias_windows_crossing_c0": cross_b_obs,
+            "clean_noncrossing_placebos": [
+                "senate_clean_placebo_left_nn.bin",
+                "senate_clean_placebo_right_nn.bin",
+            ],
         },
         "packed_binaries": artifacts,
     }

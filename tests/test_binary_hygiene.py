@@ -76,12 +76,13 @@ def test_no_github_workflows() -> None:
 def test_no_local_path_leaks_in_repo() -> None:
     offenders: list[str] = []
     for path in REPO_ROOT.rglob("*"):
-        if any(part in SKIP_DIRS for part in path.parts):
+        rel = path.relative_to(REPO_ROOT)
+        if any(part in SKIP_DIRS for part in rel.parts):
             continue
         if not path.is_file() or path.suffix.lower() not in TEXT_SUFFIXES:
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
         for lineno, line in enumerate(text.splitlines(), start=1):
             if LEAK_PATTERN.search(line):
-                offenders.append(f"{path.relative_to(REPO_ROOT)}:{lineno}: {line.strip()[:120]}")
+                offenders.append(f"{rel}:{lineno}: {line.strip()[:120]}")
     assert not offenders, "Local filesystem path leak(s) found:\n" + "\n".join(offenders)
