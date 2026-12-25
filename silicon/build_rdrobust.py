@@ -178,29 +178,30 @@ def emit_print_f64_15_subroutine(asm: Arm64Asm, fn_label: str = "_print_f64_15")
 def emit_binary_search_subroutines(asm: Arm64Asm) -> None:
     """Emit `_lower_bound_f64` (first X[i] >= d0) and `_upper_bound_f64` (first X[i] > d0).
 
+    Uses branchless `csel` + single bottom-tested loop branch (matching Clang `-O3`)
+    with IEEE-754 NaN-safe FP condition codes (`mi` for `<`, `ls` for `<=`).
+
     Inputs:  x0 = X_ptr, x1 = lo, x2 = hi, d0 = val
     Output:  x0 = index in [lo, hi]
     Clobbers: x0-x4, d1. Preserves all callee-saved regs.
     """
-    for name, branch_advance in (("_lower_bound_f64", "lt"), ("_upper_bound_f64", "le")):
+    for name, cond_advance in (("_lower_bound_f64", "mi"), ("_upper_bound_f64", "ls")):
         asm.label(name)
         loop = f"{name}_loop"
         done = f"{name}_done"
-        go_hi = f"{name}_hi"
-        asm.label(loop)
         asm.cmp(1, 2)
         asm.b_cond("hs", done)
+        asm.label(loop)
         asm.sub(3, 2, 1)
         asm.lsr_imm(3, 3, 1)
         asm.add(3, 1, 3)  # mid = lo + ((hi - lo) >> 1)
         asm.ldr_d_reg_lsl3(1, 0, 3)  # d1 = X[mid]
+        asm.add_imm(4, 3, 1)  # x4 = mid + 1
         asm.fcmp_d(1, 0)
-        asm.b_cond(branch_advance, go_hi)
-        asm.mov(2, 3)  # hi = mid
-        asm.b(loop)
-        asm.label(go_hi)
-        asm.add_imm(1, 3, 1)  # lo = mid + 1
-        asm.b(loop)
+        asm.csel(1, 4, 1, cond_advance)  # lo = cond ? (mid + 1) : lo
+        asm.csel(2, 2, 3, cond_advance)  # hi = cond ? hi : mid
+        asm.cmp(1, 2)
+        asm.b_cond("lo", loop)
         asm.label(done)
         asm.mov(0, 1)
         asm.ret()
@@ -679,15 +680,15 @@ def emit_solve_side_subroutine(asm: Arm64Asm) -> None:
     # =========================================================================
     # STEP C: PASS 1 — HOISTED-KERNEL 128-BIT NEON (2 x FP64) 14-MOMENT LOOP
     # =========================================================================
-    # Zero all 14 vector accumulators v16..v29
+    # Zero all 14 vector accumulators v16..v29 via zero-dependency movi.2d #0
     for vr in range(16, 30):
-        asm.eor_v16b(vr, vr, vr)
+        asm.movi_2d_zero(vr)
 
     asm.ldr_q(30, SP, W_C)       # v30 = dup(c)
     asm.ldr_q_lit(31, "v_one")   # v31 = dup(1.0)
     asm.ldr_q(12, SP, W_INVH)    # v12 = dup(inv_h)
     asm.ldr_q(13, SP, W_INVB)    # v13 = dup(inv_b)
-    asm.eor_v16b(14, 14, 14)     # v14 = dup(0.0)
+    asm.movi_2d_zero(14)         # v14 = dup(0.0)
     asm.ldr_q(11, SP, W_KS_H)    # v11 = dup(kscale * inv_h)
     asm.ldr_q(15, SP, W_KS_B)    # v15 = dup(kscale * inv_b)
 
@@ -963,15 +964,15 @@ def emit_solve_side_subroutine(asm: Arm64Asm) -> None:
     asm.b_cond("eq", "_p2_nn")
 
     # --- 128-bit NEON Variance Sandwich for HC0 (3), HC1 (4), HC2 (0), HC3 (1) ---
-    asm.eor_v16b(28, 28, 28)  # v28 = V_cl accumulator
-    asm.eor_v16b(29, 29, 29)  # v29 = V_rb accumulator
+    asm.movi_2d_zero(28)      # v28 = V_cl accumulator
+    asm.movi_2d_zero(29)      # v29 = V_rb accumulator
 
     # Broadcast invariant regression constants into v16..v27, v30..v31
     asm.ldr_q(30, SP, W_C)
     asm.ldr_q_lit(31, "v_one")
     asm.ldr_q(12, SP, W_INVH)
     asm.ldr_q(13, SP, W_INVB)
-    asm.eor_v16b(14, 14, 14)   # v14 = 0.0
+    asm.movi_2d_zero(14)       # v14 = 0.0
     asm.ldr_q(11, SP, W_KS_H)
     asm.ldr_q(15, SP, W_KS_B)
 
@@ -993,101 +994,142 @@ def emit_solve_side_subroutine(asm: Arm64Asm) -> None:
     asm.lsr_imm(3, 27, 1)            # x3 = neff >> 1
     asm.cbz(3, "_p2_hc_reduce")
 
-    asm.label("_p2_hc_loop")
-    asm.ldr_q_post(0, 1, 16)   # v0 = X
-    asm.ldr_q_post(1, 2, 16)   # v1 = Y
-    asm.fsub_2d(2, 0, 30)      # v2 = d = X - c
-    asm.fabs_2d(3, 2)          # v3 = |d|
+    def _emit_hc_kernel_loop(tag: str, kernel_id: int, do_lev: bool, do_hc3: bool) -> None:
+        loop_lbl = f"_p2_hc_{tag}_loop"
+        # Hoist v_hfloor (and W_TWO_IP01 for Tri where v11/v15 are unused) outside inner loop
+        hfloor_reg: int | None = None
+        two_ip01_reg: int | None = None
+        if do_lev:
+            if kernel_id == 0:
+                asm.ldr_q_lit(11, "v_hfloor")
+                asm.ldr_q(15, SP, W_TWO_IP01)
+                hfloor_reg = 11
+                two_ip01_reg = 15
+            elif kernel_id == 2:
+                asm.ldr_q_lit(14, "v_hfloor")
+                hfloor_reg = 14
 
-    # Branchless kernel weights v4=wh, v5=wb
-    asm.cbnz(24, "_p2_k_chk_epa")
-    _emit_neon_kweight_pair(asm, 0)
-    asm.b("_p2_k_done")
-    asm.label("_p2_k_chk_epa")
+        asm.label(loop_lbl)
+        asm.ldr_q_post(0, 1, 16)   # v0 = X
+        asm.ldr_q_post(1, 2, 16)   # v1 = Y
+        asm.fsub_2d(2, 0, 30)      # v2 = d = X - c
+        asm.fabs_2d(3, 2)          # v3 = |d|
+        _emit_neon_kweight_pair(asm, kernel_id)
+
+        # gh = wh * (ip00 + ip01 * d) -> v6
+        asm.orr_v16b(6, 16, 16)
+        asm.fmla_2d(6, 17, 2)
+        asm.fmul_2d(6, 6, 4)
+
+        # poly_c = iq02 + d * (iq12 + d * iq22) -> v7
+        asm.orr_v16b(7, 20, 20)
+        asm.fmla_2d(7, 21, 2)
+        asm.fmul_2d(7, 7, 2)
+        asm.fadd_2d(7, 7, 19)
+        # gb = gh - gamma * wb * poly_c -> v8
+        asm.fmul_2d(7, 7, 5)
+        asm.orr_v16b(8, 6, 6)
+        asm.fmls_2d(8, 18, 7)
+
+        # eh = y - (bp0 + bp1 * d) -> v9
+        asm.orr_v16b(9, 22, 22)
+        asm.fmla_2d(9, 23, 2)
+        asm.fsub_2d(9, 1, 9)
+
+        # eb = y - (bq0 + d * (bq1 + d * bq2)) -> v10
+        asm.orr_v16b(10, 25, 25)
+        asm.fmla_2d(10, 26, 2)
+        asm.fmul_2d(10, 10, 2)
+        asm.fadd_2d(10, 10, 24)
+        asm.fsub_2d(10, 1, 10)
+
+        # Square residuals: r2h = eh^2 -> v9, r2b = eb^2 -> v10
+        asm.fmul_2d(9, 9, 9)
+        asm.fmul_2d(10, 10, 10)
+
+        if do_lev:
+            # Leverage hii_p = wh * (ip00 + d * (two_ip01 + d * ip11)) -> v0
+            if two_ip01_reg is not None:
+                asm.orr_v16b(0, two_ip01_reg, two_ip01_reg)
+            else:
+                asm.ldr_q(0, SP, W_TWO_IP01)
+            asm.fmla_2d(0, 27, 2)
+            asm.fmul_2d(0, 0, 2)
+            asm.fadd_2d(0, 0, 16)
+            asm.fmul_2d(0, 0, 4)       # hii_p
+            asm.fsub_2d(0, 31, 0)      # 1 - hii_p
+            if hfloor_reg is not None:
+                hf = hfloor_reg
+            else:
+                asm.ldr_q_lit(3, "v_hfloor")
+                hf = 3
+            asm.fmax_2d(0, 0, hf)      # dp = max(1 - hii_p, 1e-8)
+
+            # Leverage hii_q = wb * (a0 + d*(a1 + d*(a2 + d*(a3 + d*a4)))) -> v1
+            asm.ldr_q(1, SP, W_A3)
+            asm.ldr_q(7, SP, W_A4)
+            asm.fmla_2d(1, 7, 2)
+            asm.ldr_q(7, SP, W_A2)
+            asm.fmla_2d(7, 1, 2)
+            asm.ldr_q(1, SP, W_A1)
+            asm.fmla_2d(1, 7, 2)
+            asm.ldr_q(7, SP, W_A0)
+            asm.fmla_2d(7, 1, 2)
+            asm.fmul_2d(1, 7, 5)       # hii_q
+            asm.fsub_2d(1, 31, 1)      # 1 - hii_q
+            asm.fmax_2d(1, 1, hf)      # dq = max(1 - hii_q, 1e-8)
+
+            if do_hc3:
+                asm.fmul_2d(0, 0, 0)   # dp^2
+                asm.fmul_2d(1, 1, 1)   # dq^2
+            asm.fdiv_2d(9, 9, 0)       # r2h /= dp (or dp^2)
+            asm.fdiv_2d(10, 10, 1)     # r2b /= dq (or dq^2)
+
+        # V_cl += r2h * gh^2; V_rb += r2b * gb^2
+        asm.fmul_2d(6, 6, 6)
+        asm.fmul_2d(8, 8, 8)
+        asm.fmla_2d(28, 9, 6)
+        asm.fmla_2d(29, 10, 8)
+
+        asm.subs_imm(3, 3, 1)
+        asm.b_cond("ne", loop_lbl)
+        asm.b("_p2_hc_reduce")
+
+    # Hoisted VCE x Kernel dispatch (zero kernel or VCE branches inside inner HC loops)
+    asm.cbnz(25, "_p2_vce_chk_hc3")
+    # --- VCE = HC2 (0) ---
+    asm.cbnz(24, "_p2_hc2_chk_epa")
+    _emit_hc_kernel_loop("hc2_tri", 0, True, False)
+    asm.label("_p2_hc2_chk_epa")
     asm.cmp_imm(24, 1)
-    asm.b_cond("ne", "_p2_k_uni")
-    _emit_neon_kweight_pair(asm, 1)
-    asm.b("_p2_k_done")
-    asm.label("_p2_k_uni")
-    _emit_neon_kweight_pair(asm, 2)
-    asm.label("_p2_k_done")
+    asm.b_cond("ne", "_p2_hc2_uni")
+    _emit_hc_kernel_loop("hc2_epa", 1, True, False)
+    asm.label("_p2_hc2_uni")
+    _emit_hc_kernel_loop("hc2_uni", 2, True, False)
 
-    # gh = wh * (ip00 + ip01 * d) -> v6
-    asm.orr_v16b(6, 16, 16)
-    asm.fmla_2d(6, 17, 2)
-    asm.fmul_2d(6, 6, 4)
-
-    # poly_c = iq02 + d * (iq12 + d * iq22) -> v7
-    asm.orr_v16b(7, 20, 20)
-    asm.fmla_2d(7, 21, 2)
-    asm.fmul_2d(7, 7, 2)
-    asm.fadd_2d(7, 7, 19)
-    # gb = gh - gamma * wb * poly_c -> v7
-    asm.fmul_2d(7, 7, 5)       # wb * poly_c
-    asm.orr_v16b(8, 6, 6)      # copy gh
-    asm.fmls_2d(8, 18, 7)      # v8 = gb = gh - gamma*(wb*poly_c)
-
-    # eh = y - (bp0 + bp1 * d) -> v9
-    asm.orr_v16b(9, 22, 22)
-    asm.fmla_2d(9, 23, 2)
-    asm.fsub_2d(9, 1, 9)
-
-    # eb = y - (bq0 + d * (bq1 + d * bq2)) -> v10
-    asm.orr_v16b(10, 25, 25)
-    asm.fmla_2d(10, 26, 2)
-    asm.fmul_2d(10, 10, 2)
-    asm.fadd_2d(10, 10, 24)
-    asm.fsub_2d(10, 1, 10)
-
-    # Square residuals: r2h = eh^2 -> v9, r2b = eb^2 -> v10
-    asm.fmul_2d(9, 9, 9)
-    asm.fmul_2d(10, 10, 10)
-
-    # Check if HC2 (0) or HC3 (1) leverage adjustment is needed (vce <= 1)
+    # --- VCE = HC3 (1) ---
+    asm.label("_p2_vce_chk_hc3")
     asm.cmp_imm(25, 1)
-    asm.b_cond("hi", "_p2_hc_accum")
+    asm.b_cond("ne", "_p2_vce_hc01")
+    asm.cbnz(24, "_p2_hc3_chk_epa")
+    _emit_hc_kernel_loop("hc3_tri", 0, True, True)
+    asm.label("_p2_hc3_chk_epa")
+    asm.cmp_imm(24, 1)
+    asm.b_cond("ne", "_p2_hc3_uni")
+    _emit_hc_kernel_loop("hc3_epa", 1, True, True)
+    asm.label("_p2_hc3_uni")
+    _emit_hc_kernel_loop("hc3_uni", 2, True, True)
 
-    # Leverage hii_p = wh * (ip00 + d * (two_ip01 + d * ip11)) -> v0
-    asm.ldr_q(0, SP, W_TWO_IP01)
-    asm.fmla_2d(0, 27, 2)
-    asm.fmul_2d(0, 0, 2)
-    asm.fadd_2d(0, 0, 16)
-    asm.fmul_2d(0, 0, 4)       # hii_p
-    asm.fsub_2d(0, 31, 0)      # 1 - hii_p
-    asm.ldr_q_lit(3, "v_hfloor")
-    asm.fmax_2d(0, 0, 3)       # dp = max(1 - hii_p, 1e-8)
-
-    # Leverage hii_q = wb * (a0 + d*(a1 + d*(a2 + d*(a3 + d*a4)))) -> v1
-    asm.ldr_q(1, SP, W_A3)
-    asm.ldr_q(7, SP, W_A4)
-    asm.fmla_2d(1, 7, 2)
-    asm.ldr_q(7, SP, W_A2)
-    asm.fmla_2d(7, 1, 2)
-    asm.ldr_q(1, SP, W_A1)
-    asm.fmla_2d(1, 7, 2)
-    asm.ldr_q(7, SP, W_A0)
-    asm.fmla_2d(7, 1, 2)
-    asm.fmul_2d(1, 7, 5)       # hii_q
-    asm.fsub_2d(1, 31, 1)      # 1 - hii_q
-    asm.fmax_2d(1, 1, 3)       # dq = max(1 - hii_q, 1e-8)
-
-    # If HC3 (vce == 1), square dp and dq
-    asm.cbz(25, "_p2_hc2_div")
-    asm.fmul_2d(0, 0, 0)       # dp^2
-    asm.fmul_2d(1, 1, 1)       # dq^2
-    asm.label("_p2_hc2_div")
-    asm.fdiv_2d(9, 9, 0)       # r2h /= dp (or dp^2)
-    asm.fdiv_2d(10, 10, 1)     # r2b /= dq (or dq^2)
-
-    asm.label("_p2_hc_accum")
-    # V_cl += r2h * gh^2; V_rb += r2b * gb^2
-    asm.fmul_2d(6, 6, 6)       # gh^2
-    asm.fmul_2d(8, 8, 8)       # gb^2
-    asm.fmla_2d(28, 9, 6)
-    asm.fmla_2d(29, 10, 8)
-
-    asm.subs_imm(3, 3, 1)
-    asm.b_cond("ne", "_p2_hc_loop")
+    # --- VCE = HC0 (3) / HC1 (4) ---
+    asm.label("_p2_vce_hc01")
+    asm.cbnz(24, "_p2_hc01_chk_epa")
+    _emit_hc_kernel_loop("hc01_tri", 0, False, False)
+    asm.label("_p2_hc01_chk_epa")
+    asm.cmp_imm(24, 1)
+    asm.b_cond("ne", "_p2_hc01_uni")
+    _emit_hc_kernel_loop("hc01_epa", 1, False, False)
+    asm.label("_p2_hc01_uni")
+    _emit_hc_kernel_loop("hc01_uni", 2, False, False)
 
     asm.label("_p2_hc_reduce")
     asm.faddp_d(28, 28)        # scalar V_cl
@@ -1206,8 +1248,8 @@ def emit_solve_side_subroutine(asm: Arm64Asm) -> None:
     # NEAREST-NEIGHBOR VCE (vce == 2, CCT default, zero heap allocations)
     # =========================================================================
     asm.label("_p2_nn")
-    asm.ldr_d_lit(28, "c_zero")    # V_cl
-    asm.ldr_d_lit(29, "c_zero")    # V_rb
+    asm.movi_2d_zero(28)           # V_cl
+    asm.movi_2d_zero(29)           # V_rb
     asm.ldr_d_lit(16, "c_eps_sqrt")
     asm.ldr_d(17, SP, W_C)
     asm.ldr_d(18, SP, W_INVH)
@@ -1218,19 +1260,22 @@ def emit_solve_side_subroutine(asm: Arm64Asm) -> None:
     asm.ldr_d(23, SP, W_IQ02)
     asm.ldr_d(24, SP, W_IQ12)
     asm.ldr_d(25, SP, W_IQ22)
+    asm.ldr_d_lit(26, "c_one")     # d26 = 1.0 (inlined scalar kernel constant)
+    asm.movi_2d_zero(27)           # d27 = 0.0 (inlined scalar kernel + sum init)
+    asm.ldr_d(30, SP, W_KS_H)      # d30 = kscale * inv_h (0.75*inv_h or 0.50*inv_h)
+    asm.ldr_d(31, SP, W_KS_B)      # d31 = kscale * inv_b (0.75*inv_b or 0.50*inv_b)
 
     # x1 = xs = &X[lo], x2 = ys = &Y[lo], x3 = neff, x4 = cap = min(nnmatch, neff - 1)
     asm.add(1, 19, 21, shift_lsl=3)
     asm.add(2, 20, 21, shift_lsl=3)
     asm.mov(3, 27)
+    asm.cbz(3, "_p2_store")
     asm.sub_imm(4, 3, 1)
     asm.cmp(26, 4)
     asm.csel(4, 26, 4, "lo")       # x4 = cap
 
     asm.movz(5, 0)                 # x5 = pos = 0
     asm.label("_nn_pos_loop")
-    asm.cmp(5, 3)
-    asm.b_cond("hs", "_p2_store")
 
     asm.ldr_d_reg_lsl3(8, 1, 5)    # d8 = xp = xs[pos]
     asm.mov(6, 5)                  # x6 = li = pos
@@ -1327,7 +1372,7 @@ def emit_solve_side_subroutine(asm: Arm64Asm) -> None:
     asm.label("_nn_sum")
     asm.sub(8, 7, 6)               # x8 = Ji
     asm.cbz(8, "_ss_degenerate")
-    asm.ldr_d_lit(9, "c_zero")     # d9 = sy
+    asm.fmov_d(9, 27)              # d9 = sy = 0.0 (zero rodata load)
     asm.mov(9, 6)                  # x9 = j = li
     asm.label("_nn_sum_loop")
     asm.ldr_d_reg_lsl3(10, 2, 9)
@@ -1347,19 +1392,43 @@ def emit_solve_side_subroutine(asm: Arm64Asm) -> None:
     asm.fdiv_d(11, 11, 12)         # Ji / (Ji + 1)
     asm.fmul_d(13, 11, 9)          # d13 = r2
 
-    # Compute wh (d14), wb (d15) for d = xp - c
+    # Inlined scalar kernel weights wh (d14), wb (d15) for d = xp - c (matches C static inline)
     asm.fsub_d(12, 8, 17)          # d12 = d = xp - c
     asm.fabs_d(11, 12)             # d11 = |d|
-    asm.mov(0, 24)
-    asm.fmov_d(0, 11)
-    asm.fmov_d(1, 18)
-    asm.bl("_kweight_scalar")
-    asm.fmov_d(14, 0)              # d14 = wh
-    asm.fmov_d(0, 11)
-    asm.fmov_d(1, 19)
-    asm.bl("_kweight_scalar")
-    asm.fmov_d(15, 0)              # d15 = wb
+    asm.cbnz(24, "_nn_kw_chk_epa")
+    # Triangular: max(1 - |d|*inv_h, 0) * inv_h
+    asm.fmsub_d(14, 11, 18, 26)
+    asm.fmax_d(14, 14, 27)
+    asm.fmul_d(14, 14, 18)
+    asm.fmsub_d(15, 11, 19, 26)
+    asm.fmax_d(15, 15, 27)
+    asm.fmul_d(15, 15, 19)
+    asm.b("_nn_kw_done")
 
+    asm.label("_nn_kw_chk_epa")
+    asm.cmp_imm(24, 1)
+    asm.b_cond("ne", "_nn_kw_uni")
+    # Epanechnikov: max(1 - u^2, 0) * (0.75 * inv_h)
+    asm.fmul_d(14, 11, 18)
+    asm.fmsub_d(14, 14, 14, 26)
+    asm.fmax_d(14, 14, 27)
+    asm.fmul_d(14, 14, 30)
+    asm.fmul_d(15, 11, 19)
+    asm.fmsub_d(15, 15, 15, 26)
+    asm.fmax_d(15, 15, 27)
+    asm.fmul_d(15, 15, 31)
+    asm.b("_nn_kw_done")
+
+    asm.label("_nn_kw_uni")
+    # Uniform: (u <= 1.0) ? (0.5 * inv_h) : 0.0
+    asm.fmul_d(14, 11, 18)
+    asm.fcmp_d(14, 26)
+    asm.fcsel_d(14, 30, 27, "ls")
+    asm.fmul_d(15, 11, 19)
+    asm.fcmp_d(15, 26)
+    asm.fcsel_d(15, 31, 27, "ls")
+
+    asm.label("_nn_kw_done")
     # gh = wh * (ip00 + ip01 * d) -> d0
     asm.fmadd_d(0, 21, 12, 20)
     asm.fmul_d(0, 0, 14)
@@ -1376,7 +1445,9 @@ def emit_solve_side_subroutine(asm: Arm64Asm) -> None:
     asm.fmadd_d(29, 13, 1, 29)
 
     asm.add_imm(5, 5, 1)
-    asm.b("_nn_pos_loop")
+    asm.cmp(5, 3)
+    asm.b_cond("lo", "_nn_pos_loop")
+    asm.b("_p2_store")
 
     # =========================================================================
     # DEGENERATE / SINGULAR HANDLER & EPILOGUE

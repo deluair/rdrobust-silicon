@@ -172,6 +172,62 @@ typedef struct {
         v_rb += r2b * gb * gb;                                            \
     }
 
+#define PASS2_NN_BODY(KW_FN)                                              \
+    do {                                                                  \
+        for (uint64_t pos = 0; pos < neff; pos++) {                       \
+            double xp = xs[pos];                                          \
+            uint64_t li = pos;                                            \
+            while (li > 0 && xs[li - 1] == xp) li--;                      \
+            uint64_t ri = pos;                                            \
+            while (ri + 1 < neff && xs[ri + 1] == xp) ri++;               \
+            while ((ri - li) < cap) {                                     \
+                if (li == 0) {                                            \
+                    double vr = xs[ri + 1];                               \
+                    ri++;                                                 \
+                    while (ri + 1 < neff && xs[ri + 1] == vr) ri++;       \
+                } else if (ri + 1 >= neff) {                              \
+                    double vl = xs[li - 1];                               \
+                    li--;                                                 \
+                    while (li > 0 && xs[li - 1] == vl) li--;              \
+                } else {                                                  \
+                    double dleft = xp - xs[li - 1];                       \
+                    double dright = xs[ri + 1] - xp;                      \
+                    double nn_tol = ((dleft > dright) ? dleft : dright) * eps_sqrt; \
+                    if (dleft - dright > nn_tol) {                        \
+                        double vr = xs[ri + 1];                           \
+                        ri++;                                             \
+                        while (ri + 1 < neff && xs[ri + 1] == vr) ri++;   \
+                    } else if (dright - dleft > nn_tol) {                 \
+                        double vl = xs[li - 1];                           \
+                        li--;                                             \
+                        while (li > 0 && xs[li - 1] == vl) li--;          \
+                    } else {                                              \
+                        double vr = xs[ri + 1];                           \
+                        ri++;                                             \
+                        while (ri + 1 < neff && xs[ri + 1] == vr) ri++;   \
+                        double vl = xs[li - 1];                           \
+                        li--;                                             \
+                        while (li > 0 && xs[li - 1] == vl) li--;          \
+                    }                                                     \
+                }                                                         \
+            }                                                             \
+            uint64_t ji = ri - li;                                        \
+            double sy = 0.0;                                              \
+            for (uint64_t j = li; j <= ri; j++) sy += ys[j];              \
+            sy -= ys[pos];                                                \
+            double diff = ys[pos] - sy / (double)ji;                      \
+            double r2 = ((double)ji / (double)(ji + 1)) * diff * diff;    \
+            double d = xp - c;                                            \
+            double ad = fabs(d);                                          \
+            double wh = KW_FN(ad, inv_h);                                 \
+            double wb = KW_FN(ad, inv_b);                                 \
+            double gh = wh * (ip00 + ip01 * d);                           \
+            double gb = gh - gamma * wb * (iq02 + d * (iq12 + d * iq22)); \
+            v_cl += r2 * gh * gh;                                         \
+            v_rb += r2 * gb * gb;                                         \
+        }                                                                 \
+    } while (0)
+
 static inline __attribute__((always_inline)) uint64_t count_within_bw(
     const double *X,
     uint64_t lo,
@@ -310,59 +366,9 @@ static SideOut solve_side(
         const uint64_t cap = (nnmatch < neff - 1) ? nnmatch : (neff - 1);
         const double *xs = X + lo;
         const double *ys = Y + lo;
-        for (uint64_t pos = 0; pos < neff; pos++) {
-            double xp = xs[pos];
-            uint64_t li = pos;
-            while (li > 0 && xs[li - 1] == xp) li--;
-            uint64_t ri = pos;
-            while (ri + 1 < neff && xs[ri + 1] == xp) ri++;
-            while ((ri - li) < cap) {
-                if (li == 0) {
-                    double vr = xs[ri + 1];
-                    ri++;
-                    while (ri + 1 < neff && xs[ri + 1] == vr) ri++;
-                } else if (ri + 1 >= neff) {
-                    double vl = xs[li - 1];
-                    li--;
-                    while (li > 0 && xs[li - 1] == vl) li--;
-                } else {
-                    double dleft = xp - xs[li - 1];
-                    double dright = xs[ri + 1] - xp;
-                    double nn_tol = ((dleft > dright) ? dleft : dright) * eps_sqrt;
-                    if (dleft - dright > nn_tol) {
-                        double vr = xs[ri + 1];
-                        ri++;
-                        while (ri + 1 < neff && xs[ri + 1] == vr) ri++;
-                    } else if (dright - dleft > nn_tol) {
-                        double vl = xs[li - 1];
-                        li--;
-                        while (li > 0 && xs[li - 1] == vl) li--;
-                    } else {
-                        double vr = xs[ri + 1];
-                        ri++;
-                        while (ri + 1 < neff && xs[ri + 1] == vr) ri++;
-                        double vl = xs[li - 1];
-                        li--;
-                        while (li > 0 && xs[li - 1] == vl) li--;
-                    }
-                }
-            }
-            uint64_t ji = ri - li;
-            double sy = 0.0;
-            for (uint64_t j = li; j <= ri; j++) sy += ys[j];
-            sy -= ys[pos];
-            double diff = ys[pos] - sy / (double)ji;
-            double r2 = ((double)ji / (double)(ji + 1)) * diff * diff;
-
-            double d = xp - c;
-            double ad = fabs(d);
-            double wh = kweight_any(ad, inv_h, kernel);
-            double wb = kweight_any(ad, inv_b, kernel);
-            double gh = wh * (ip00 + ip01 * d);
-            double gb = gh - gamma * wb * (iq02 + d * (iq12 + d * iq22));
-            v_cl += r2 * gh * gh;
-            v_rb += r2 * gb * gb;
-        }
+        if (kernel == 0) { PASS2_NN_BODY(kweight_tri); }
+        else if (kernel == 1) { PASS2_NN_BODY(kweight_epa); }
+        else { PASS2_NN_BODY(kweight_uni); }
     } else {
         double two_ip01 = 2.0 * ip01;
         double a0 = iq00;
